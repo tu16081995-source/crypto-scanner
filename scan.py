@@ -2,28 +2,70 @@ import os
 import time
 import requests
 
-BASE = "https://www.okx.com"
-TOP_N = 400
+OKX = "https://www.okx.com"
+BIN = "https://data-api.binance.vision"
+MAX_COINS = 600
 MIN_VOL_USDT = 3000000
 MAX_DIST = 3.0
 MIN_SCORE = 2
-STABLES = {"USDC", "DAI", "TUSD", "FDUSD", "USDD", "PYUSD", "USDG"}
+STABLES = {"USDC", "DAI", "TUSD", "FDUSD", "USDD", "PYUSD", "USDG",
+           "USDP", "EUR", "AEUR", "USD1", "XUSD"}
 TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
 
-def api(path, params):
-    time.sleep(0.2)
-    return requests.get(BASE + path, params=params, timeout=20).json()
+def get(url, params):
+    time.sleep(0.15)
+    return requests.get(url, params=params, timeout=20).json()
 
 
-def candles(inst):
-    r = api("/api/v5/market/candles",
-            {"instId": inst, "bar": "1Dutc", "limit": "300"})
+def okx_candles(sym):
+    r = get(OKX + "/api/v5/market/candles",
+            {"instId": sym, "bar": "1Dutc", "limit": "300"})
     rows = [x for x in r.get("data", []) if x[8] == "1"]
     rows.reverse()
     return [(float(x[1]), float(x[2]), float(x[3]),
              float(x[4]), float(x[5])) for x in rows]
+
+
+def bin_candles(sym):
+    r = get(BIN + "/api/v3/klines",
+            {"symbol": sym, "interval": "1d", "limit": "300"})
+    now = time.time() * 1000
+    rows = [x for x in r if x[6] < now]
+    return [(float(x[1]), float(x[2]), float(x[3]),
+             float(x[4]), float(x[5])) for x in rows]
+
+
+def okx_list():
+    t = get(OKX + "/api/v5/market/tickers", {"instType": "SPOT"})["data"]
+    out = {}
+    for x in t:
+        if not x["instId"].endswith("-USDT"):
+            continue
+        base = x["instId"].split("-")[0]
+        if base in STABLES or float(x["volCcy24h"]) < MIN_VOL_USDT:
+            continue
+        out[base] = ("OKX", x["instId"], float(x["volCcy24h"]))
+    return out
+
+
+def bin_list():
+    t = get(BIN + "/api/v3/ticker/24hr", {})
+    out = {}
+    bad = ("UP", "DOWN", "BULL", "BEAR")
+    for x in t:
+        s = x["symbol"]
+        if not s.endswith("USDT"):
+            continue
+        base = s[:-4]
+        if base in STABLES or base.endswith(bad):
+            continue
+        v = float(x["quoteVolume"])
+        if v < MIN_VOL_USDT:
+            continue
+        out[base] = ("BIN", s, v)
+    return out
 
 
 def ema(values, n):
@@ -50,8 +92,7 @@ def rsi(closes, n=6):
     return 100 - 100 / (1 + ag / al)
 
 
-def analyze(inst):
-    cs = candles(inst)
+def analyze(name, cs):
     if len(cs) < 210:
         return None
     closes = [x[3] for x in cs]
@@ -73,9 +114,7 @@ def analyze(inst):
             return None
         side, sl = "LONG", l
         dist = (c - max(es)) / c * 100
-    if not side:
-        return None
-    if dist > MAX_DIST:
+    if not side or dist > MAX_DIST:
         return None
     risk = abs(sl - c)
     if risk == 0:
@@ -83,8 +122,7 @@ def analyze(inst):
     avg_body = sum(abs(x[3] - x[0]) for x in cs[-12:-2]) / 10
     avg_vol = sum(x[4] for x in cs[-22:-2]) / 20
     r6 = rsi(closes, 6)
-    score = 0
-    why = []
+    score, why = 0, []
     if body >= avg_body:
         score += 1
         why.append("thân nến lớn hơn trung bình")
@@ -96,7 +134,7 @@ def analyze(inst):
         why.append("RSI chưa cực đoan")
     sgn = -1 if side == "SHORT" else 1
     return {
-        "inst": inst, "side": side, "entry": c, "sl": sl,
+        "inst": name, "side": side, "entry": c, "sl": sl,
         "risk_pct": risk / c * 100, "dist": dist, "rsi": r6,
         "tp2": c + sgn * 2 * risk, "tp3": c + sgn * 3 * risk,
         "score": score, "why": why,
@@ -115,31 +153,45 @@ def send(text):
 
 
 def main():
-    t = api("/api/v5/market/tickers", {"instType": "SPOT"})["data"]
-    t = [x for x in t
-         if x["instId"].endswith("-USDT")
-         and x["instId"].split("-")[0] not in STABLES
-         and float(x["volCcy24h"]) >= MIN_VOL_USDT]
-    t.sort(key=lambda x: float(x["volCcy24h"]), reverse=True)
-    t = t[:TOP_N]
+    coins = {}
+    note = ""
+    try:
+        coins.update(okx_list())
+    except Exception as e:
+        note += "OKX lỗi. "
+        print("okx", e)
+    try:
+        b = bin_list()
+        coins.update(b)
+        if not b:
+            note += "Binance không trả dữ liệu. "
+    except Exception as e:
+        note += "Binance không truy cập được. "
+        print("bin", e)
+    items = sorted(coins.items(), key=lambda kv: -kv[1][2])[:MAX_COINS]
+    nb = sum(1 for _, v in items if v[0] == "BIN")
     found = []
-    for x in t:
+    for base, (src, sym, vol) in items:
         try:
-            res = analyze(x["instId"])
+            cs = bin_candles(sym) if src == "BIN" else okx_candles(sym)
+            res = analyze(f"{base}-USDT ({src})", cs)
             if res:
                 found.append(res)
         except Exception as e:
-            print("loi", x["instId"], e)
+            print("loi", sym, e)
     found.sort(key=lambda r: (-r["score"], r["side"] != "SHORT", r["dist"]))
     picks = [r for r in found if r["score"] >= MIN_SCORE][:2]
-    head = f"(Đã quét {len(t)} coin, khối lượng từ 3 triệu USDT)\n"
+    head = (f"(Đã quét {len(items)} coin: Binance {nb}, "
+            f"OKX {len(items) - nb}. Khối lượng từ 3 triệu USDT)\n")
+    if note:
+        head += f"Lưu ý: {note}\n"
     if not picks:
         send(head + f"Không có kèo nhấn chìm nào nằm sát EMA "
              f"(trong {MAX_DIST:.0f}%) đạt chuẩn.\n"
              "Không có kèo thì nghỉ, đừng ép vào lệnh.")
         return
-    msg = ("Kèo nhấn chìm sát EMA, nến ngày vừa đóng\n" + head +
-           "Theo backtest: SHORT có lợi thế, LONG gần hòa vốn.\n")
+    msg = "Kèo nhấn chìm sát EMA, nến ngày vừa đóng\n" + head
+    msg += "Theo backtest: SHORT có lợi thế, LONG gần hòa vốn.\n"
     for i, r in enumerate(picks, 1):
         tag = "" if r["side"] == "SHORT" else " (kèo yếu hơn)"
         msg += (
