@@ -6,10 +6,10 @@ OKX = "https://www.okx.com"
 BIN = "https://data-api.binance.vision"
 MAX_COINS = 600
 MIN_VOL_USDT = 3000000
-MAX_DIST = 3.0
+NEAR_EMA = 5.0
 MIN_SCORE = 2
 STABLES = {"USDC", "DAI", "TUSD", "FDUSD", "USDD", "PYUSD", "USDG",
-           "USDP", "EUR", "AEUR", "USD1", "XUSD"}
+           "USDP", "EUR", "AEUR", "USD1", "XUSD", "U"}
 TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
@@ -99,26 +99,21 @@ def analyze(name, cs):
     es = [ema(closes, 34), ema(closes, 89), ema(closes, 200)]
     po, ph, pl, pc, pv = cs[-2]
     o, h, l, c, v = cs[-1]
-    body = abs(c - o)
-    pbody = abs(pc - po)
-    if body == 0 or pbody == 0 or body < 1.5 * pbody:
+    if c == o:
         return None
     side = None
     if pc > po and c < o and o >= pc and c <= po and c < min(es):
-        if h < min(es):
-            return None
         side, sl = "SHORT", h
         dist = (min(es) - c) / c * 100
     elif pc < po and c > o and o <= pc and c >= po and c > max(es):
-        if l > max(es):
-            return None
         side, sl = "LONG", l
         dist = (c - max(es)) / c * 100
-    if not side or dist > MAX_DIST:
+    if not side:
         return None
     risk = abs(sl - c)
-    if risk == 0:
+    if risk == 0 or risk / c * 100 < 0.5:
         return None
+    body = abs(c - o)
     avg_body = sum(abs(x[3] - x[0]) for x in cs[-12:-2]) / 10
     avg_vol = sum(x[4] for x in cs[-22:-2]) / 20
     r6 = rsi(closes, 6)
@@ -129,6 +124,9 @@ def analyze(name, cs):
     if v >= 1.2 * avg_vol:
         score += 1
         why.append("volume cao")
+    if dist <= NEAR_EMA:
+        score += 1
+        why.append("gần EMA")
     if (side == "SHORT" and r6 >= 25) or (side == "LONG" and r6 <= 75):
         score += 1
         why.append("RSI chưa cực đoan")
@@ -182,21 +180,23 @@ def main():
     found.sort(key=lambda r: (-r["score"], r["side"] != "SHORT", r["dist"]))
     picks = [r for r in found if r["score"] >= MIN_SCORE][:2]
     head = (f"(Đã quét {len(items)} coin: Binance {nb}, "
-            f"OKX {len(items) - nb}. Khối lượng từ 3 triệu USDT)\n")
+            f"OKX {len(items) - nb}. Khối lượng từ 3 triệu USDT)\n"
+            f"Nhấn chìm ngoài 3 EMA: {len(found)} coin, "
+            f"đạt từ {MIN_SCORE}/4 điểm: "
+            f"{sum(1 for r in found if r['score'] >= MIN_SCORE)} coin\n")
     if note:
         head += f"Lưu ý: {note}\n"
     if not picks:
-        send(head + f"Không có kèo nhấn chìm nào nằm sát EMA "
-             f"(trong {MAX_DIST:.0f}%) đạt chuẩn.\n"
+        send(head + "Không có kèo đủ điểm hôm nay.\n"
              "Không có kèo thì nghỉ, đừng ép vào lệnh.")
         return
-    msg = "Kèo nhấn chìm sát EMA, nến ngày vừa đóng\n" + head
+    msg = "Kèo nhấn chìm, nến ngày vừa đóng\n" + head
     msg += "Theo backtest: SHORT có lợi thế, LONG gần hòa vốn.\n"
     for i, r in enumerate(picks, 1):
         tag = "" if r["side"] == "SHORT" else " (kèo yếu hơn)"
         msg += (
             f"\n{i}) {r['inst']} - {r['side']}{tag} "
-            f"(điểm {r['score']}/3)\n"
+            f"(điểm {r['score']}/4)\n"
             f"Vào ~{r['entry']:.6g}\n"
             f"SL tham khảo (đỉnh/đáy nến): {r['sl']:.6g} "
             f"({r['risk_pct']:.1f}%)\n"
